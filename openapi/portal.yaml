@@ -1,0 +1,1061 @@
+openapi: 3.0.3
+info:
+  title: Larabee Portal API
+  description: |
+    Public API for the **Larabee learner portal**.
+
+    Use this API to drive a learner portal end to end: resolve the sign-in
+    method, list a tenant's catalog, load lesson detail (with resume), post
+    playback events, and read the signed-in learner's profile + personal
+    analytics. Anonymous visitor sessions and self-enrollment are supported
+    for public portals.
+
+    ## Audience
+
+    - Operators running the Larabee learner portal
+    - Integrators building their own portal UI against this API
+
+    ## Versioning
+
+    URL-path versioning. The current version is **v1**.
+
+    Within `v1`, changes are **additive only** — new optional response
+    fields, new endpoints, and new optional query parameters may appear,
+    but nothing existing changes shape or is removed.
+
+    ## Authentication
+
+    Every request carries an `Authorization: Bearer <token>` header. Three
+    bearer types are accepted:
+
+    - **Tenant portal token** (`tpt_<hex>`) — server-side credential for
+      anonymous and integrator contexts.
+    - **Visitor session token** — short-lived (~1 hour) bearer for
+      anonymous browser-side calls, minted from a tenant portal token via
+      `POST /auth/visitor-session`.
+    - **User session token** — a signed-in learner's session issued by the
+      sign-in flow (SSO or password).
+
+    ### Signing in (getting a token)
+
+    Sign-in is **email-first**:
+
+    1. `POST /auth/method` with `{ email }` (no bearer) → `{ method: 'password' }`
+       or `{ method: 'sso', domain }`.
+    2. For `sso`, call `supabase.auth.signInWithSSO({ domain })` (Supabase JS)
+       and redirect to the returned URL; for `password`, call
+       `supabase.auth.signInWithPassword({ email, password })`.
+    3. Use the resulting Supabase session `access_token` as the
+       `Authorization: Bearer` on every subsequent call.
+
+   
+    ## CORS
+
+    All portal API endpoints respond to cross-origin requests with
+    `Access-Control-Allow-Origin: *`, so browser-side code can call the
+    API from any origin.
+
+    ## Stable response shapes
+
+    Treat this spec as the source of truth for response shapes. New
+    optional fields may be added over time, so clients should ignore any
+    fields they don't recognize.
+
+    ## Portal disabled
+
+    A tenant may disable their portal. When disabled, every endpoint
+    except `GET /config` returns `503 portal_disabled`. Re-enabling
+    restores prior state with no data loss. Build your integration so a
+    `503` surface is rendered gracefully (a "currently unavailable" page)
+    rather than as an error. `GET /config` itself remains accessible so
+    your client can render the unavailable surface.
+
+  version: 1.0.0
+
+servers:
+  - url: https://app.heylarabee.com/api/portal/v1
+    description: Production
+  - url: http://localhost:3000/api/portal/v1
+    description: Local development
+
+security:
+  - BearerAuth: []
+
+tags:
+  - name: Auth
+    description: Sign-in method lookup, SSO completion, visitor sessions, and self-enrollment.
+  - name: Catalog
+    description: Browse lessons + load lesson detail.
+  - name: Playback
+    description: Lesson playback event ingest.
+  - name: Me
+    description: The signed-in account-holder's profile + personal analytics.
+  - name: Config
+    description: Tenant portal configuration.
+  - name: Operational
+    description: Operational endpoints (health checks, etc.).
+
+paths:
+  # ============================================================================
+  # OPERATIONAL
+  # ============================================================================
+  /health:
+    get:
+      summary: Smoke check for the portal API surface
+      description: |
+        Returns a small JSON payload confirming the portal API is reachable.
+        Auth is enforced (the kill switch is not). Use to verify integration
+        plumbing before exercising real endpoints.
+      tags:
+        - Operational
+      responses:
+        '200':
+          description: Portal API is reachable
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status]
+                properties:
+                  status:
+                    type: string
+                    enum: [ok]
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+
+  # ============================================================================
+  # CONFIG
+  # ============================================================================
+  /config:
+    get:
+      summary: Tenant portal configuration
+      description: |
+        Returns the per-tenant configuration the portal client needs at
+        boot.
+
+        The tenant is identified by your bearer token — no query
+        parameter is needed.
+
+        **This endpoint remains accessible even when the portal is
+        otherwise disabled**, so the client can render the appropriate
+        "unavailable" surface. When `portal_enabled = false`, no
+        `catalog` block is returned.
+      tags:
+        - Config
+      responses:
+        '200':
+          description: Portal config
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PortalConfigResponse'
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+
+  # ============================================================================
+  # AUTH (sign-in, SSO, visitor sessions, enrollment)
+  # ============================================================================
+  /auth/method:
+    post:
+      summary: Resolve the sign-in method for an email (public, pre-auth)
+      description: |
+        PUBLIC and pre-auth (no bearer). Given an email, returns whether to
+        prompt for a password or hand off to the tenant's IdP via SSO — this
+        drives an email-first login. Never confirms whether a specific email is
+        registered (enumeration-leak safe). Wildcard CORS, so a custom portal on
+        its own origin can call it before any sign-in.
+
+        On `sso`, pass the returned `domain` to `supabase.auth.signInWithSSO`.
+      tags:
+        - Auth
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email]
+              properties:
+                email:
+                  type: string
+                  format: email
+      responses:
+        '200':
+          description: The sign-in method for this email
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - type: object
+                    required: [method]
+                    properties:
+                      method:
+                        type: string
+                        enum: [password]
+                  - type: object
+                    required: [method, domain]
+                    properties:
+                      method:
+                        type: string
+                        enum: [sso]
+                      domain:
+                        type: string
+                        description: IdP domain to pass to signInWithSSO.
+        '400':
+          description: Missing email
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /auth/visitor-session:
+    post:
+      summary: Mint an anonymous visitor session (public portal)
+      description: |
+        Exchanges a **tenant portal token** (`tpt_…`, your server-side
+        credential) for a short-lived anonymous **visitor session token** that a
+        browser then presents as its bearer on subsequent calls. Server-to-server
+        only — never expose the `tpt_` to a browser. Pass `visitor_id` from the
+        long-lived `larabee_visitor_id` cookie to keep the same anonymous
+        identity across visits; omit it to mint a new one. Requires public access
+        to be enabled for the tenant.
+      tags:
+        - Auth
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                visitor_id:
+                  type: string
+                  description: Existing visitor id to reuse; a new one is minted if omitted.
+      responses:
+        '200':
+          description: A fresh visitor session
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [visitor_token, visitor_id, expires_in]
+                properties:
+                  visitor_token:
+                    type: string
+                    description: Short-lived bearer for subsequent portal calls.
+                  visitor_id:
+                    type: string
+                  expires_in:
+                    type: integer
+                    description: Token lifetime in seconds.
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+        '403':
+          description: The bearer was not a tenant portal token (`tpt_`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '429':
+          $ref: '#/components/responses/RateLimitedError'
+        '503':
+          $ref: '#/components/responses/PortalDisabledError'
+
+  /auth/jit-reconcile:
+    post:
+      summary: Finish an SSO sign-in (provision + tenant-stamp)
+      description: |
+        Pre-auth. After the IdP returns and Supabase establishes a session, POST
+        that session's bearer here to provision the account just-in-time and
+        stamp the tenant onto its token. The client MUST then call
+        `supabase.auth.refreshSession()` before any other portal call. Lets a
+        portal run its own SSO callback without touching an admin route.
+      tags:
+        - Auth
+      security:
+        - BearerAuth: []
+      responses:
+        '200':
+          description: Reconciled — refresh the session next
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [success, role]
+                properties:
+                  success:
+                    type: boolean
+                  role:
+                    type: string
+                    description: The resolved account role.
+                  refresh_required:
+                    type: boolean
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+        '403':
+          description: No SSO-enabled tenant claims this email's domain.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /auth/signup:
+    post:
+      summary: Self-enroll a learner account (public portal)
+      description: |
+        Creates a learner account from an anonymous visitor session — requires a
+        **visitor session** bearer (see `/auth/visitor-session`). Gated on the
+        tenant's self-enrollment setting and protected by CAPTCHA when the portal
+        is configured for it. On success a verification email is sent and the
+        visitor's anonymous progress is merged into the new account; the learner
+        confirms via the emailed link to finish. To avoid account enumeration the
+        response is intentionally generic when the email can't be used.
+      tags:
+        - Auth
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email, password, full_name]
+              properties:
+                email:
+                  type: string
+                  format: email
+                password:
+                  type: string
+                  minLength: 8
+                full_name:
+                  type: string
+                captcha_token:
+                  type: string
+                  description: CAPTCHA token, required when the portal is configured for it.
+      responses:
+        '201':
+          description: Account created; verification email sent
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status]
+                properties:
+                  status:
+                    type: string
+                    enum: [verification_sent]
+                  merged_instances:
+                    type: integer
+                    description: Number of anonymous lessons merged into the new account.
+        '400':
+          description: Invalid details or failed CAPTCHA.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+        '403':
+          description: Self-enrollment is disabled, or the bearer was not a visitor session.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: The account could not be created (the email may already be registered).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '429':
+          $ref: '#/components/responses/RateLimitedError'
+        '503':
+          $ref: '#/components/responses/PortalDisabledError'
+
+  # ============================================================================
+  # CATALOG
+  # ============================================================================
+  /lessons:
+    get:
+      summary: List lessons in the tenant catalog
+      description: |
+        Returns visible lesson cards for the caller, each carrying the
+        section it belongs to (`new` / `in_progress` / `finished`).
+        Sections are derived from the caller's engagement; group rows by
+        `section` client-side to render the standard portal layout.
+
+        Each row is a single (lesson_model, published_version) pair.
+        Multiple versions of the same lesson can appear in the response
+        when the caller has engaged with more than one version of it (for
+        example, a yearly compliance course where the caller has
+        completed both the 2025 and 2026 versions).
+
+        ### Visibility
+
+        Three gates apply before a card is returned:
+
+        1. The version is marked `portal_visible` by an operator.
+        2. The version's status (approved / draft / in_review) is allowed
+           by the tenant's portal visibility policy.
+        3. The caller has access to the lesson's tenant.
+
+        Draft and in-review lessons appear only when the tenant has opted
+        them in via portal settings.
+
+        ### Pagination
+
+        Infinite-scroll model: pass `offset` and follow
+        `pagination.next_offset` until exhausted. Page size defaults to
+        24 and may be lower than the tenant's configured
+        `catalog.max_page_size`.
+      tags:
+        - Catalog
+      parameters:
+        - name: q
+          in: query
+          description: |
+            Case-insensitive substring search across `title`, `author_name`,
+            and `author_organization`.
+          required: false
+          schema:
+            type: string
+        - name: tag
+          in: query
+          description: |
+            Filter by tag. Repeat the parameter or pass a comma-separated
+            list to require multiple tags (intersection semantics).
+          required: false
+          schema:
+            type: array
+            items:
+              type: string
+        - name: sort
+          in: query
+          required: false
+          schema:
+            type: string
+            enum: [newest_published, oldest_published, alphabetical, last_touched]
+            default: newest_published
+        - name: limit
+          in: query
+          required: false
+          schema:
+            type: integer
+            default: 24
+            minimum: 1
+            maximum: 200
+        - name: offset
+          in: query
+          required: false
+          schema:
+            type: integer
+            default: 0
+            minimum: 0
+      responses:
+        '200':
+          description: Lesson catalog rows
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CatalogResponse'
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+        '503':
+          $ref: '#/components/responses/PortalDisabledError'
+
+  # ============================================================================
+  # PLAYBACK
+  # ============================================================================
+  /events:
+    post:
+      summary: Ingest lesson playback events
+      description: |
+        Appends a batch of progress events for a lesson version and lazily
+        creates the caller's lesson instance (no separate "start" call). On a
+        `lesson_complete` event the instance is sealed — **write-once**: an
+        already-sealed instance is never re-sealed.
+
+        Events are filtered by the tenant's capture level before persistence;
+        the response reports how many were `accepted` vs `discarded`. When
+        everything is filtered out the status is `202` (no instance touched),
+        otherwise `201`.
+      tags:
+        - Playback
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [lesson_id, version_id, events]
+              properties:
+                lesson_id:
+                  type: string
+                  format: uuid
+                version_id:
+                  type: string
+                  format: uuid
+                events:
+                  type: array
+                  minItems: 1
+                  items:
+                    $ref: '#/components/schemas/ProgressEvent'
+      responses:
+        '201':
+          description: Events appended (and instance sealed if completed)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EventsResponse'
+        '202':
+          description: All events filtered out by capture level; nothing persisted
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EventsResponse'
+        '400':
+          description: Invalid body
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+        '404':
+          description: Lesson version not found in this tenant
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          $ref: '#/components/responses/PortalDisabledError'
+
+  # ============================================================================
+  # ME (personal — SSO + local account-holders only)
+  # ============================================================================
+  /me/profile:
+    get:
+      summary: The caller's profile
+      description: |
+        Returns the signed-in account-holder's profile. Available to SSO and
+        local (password) users only — a Larabee account JWT. LMS-launched and
+        anonymous callers receive `401`.
+      tags:
+        - Me
+      responses:
+        '200':
+          description: Profile
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MeProfile'
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+        '503':
+          $ref: '#/components/responses/PortalDisabledError'
+    patch:
+      summary: Update the caller's display name
+      description: |
+        Updates `full_name` and returns the fresh profile. Identity edits are
+        for local users; SSO identities are owned by the IdP.
+      tags:
+        - Me
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [full_name]
+              properties:
+                full_name:
+                  type: string
+                  minLength: 1
+                  maxLength: 200
+      responses:
+        '200':
+          description: Updated profile
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MeProfile'
+        '400':
+          description: Invalid body
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+        '503':
+          $ref: '#/components/responses/PortalDisabledError'
+
+  /me/avatar:
+    post:
+      summary: Upload the caller's avatar
+      description: |
+        Replaces the caller's avatar. Body is a base64-encoded image (no
+        `data:` prefix); the portal client converts to a square webp before
+        sending. Max 5MB. Local users only in practice.
+      tags:
+        - Me
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [file_data, mime_type]
+              properties:
+                file_data:
+                  type: string
+                  description: Base64-encoded image bytes.
+                mime_type:
+                  type: string
+                  enum: [image/jpeg, image/png, image/webp, image/gif]
+      responses:
+        '200':
+          description: Avatar updated
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [avatar_signed_url]
+                properties:
+                  avatar_signed_url:
+                    type: string
+                    nullable: true
+        '400':
+          description: Missing/invalid image, disallowed type, or too large
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+        '503':
+          $ref: '#/components/responses/PortalDisabledError'
+
+  /me/analytics:
+    get:
+      summary: The caller's personal analytics ("my progress")
+      description: |
+        Returns total time spent, lessons-completed count, and Finished +
+        In-Progress lists (the latter with real percent-complete). Summed
+        across versions (no dedup). SSO and local users only.
+      tags:
+        - Me
+      responses:
+        '200':
+          description: Personal analytics
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MeAnalyticsResponse'
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+        '503':
+          $ref: '#/components/responses/PortalDisabledError'
+
+  /me/activate:
+    post:
+      summary: Activate the signed-in account after email confirmation
+      description: |
+        Flips the signed-in learner's status from "invited" to "active" — the
+        completion step of self-enrollment, called once the email-confirmation
+        link has been verified. Idempotent: a no-op on an already-active account.
+      tags:
+        - Me
+      responses:
+        '200':
+          description: Activated (or already active)
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [ok]
+                properties:
+                  ok:
+                    type: boolean
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+        '503':
+          $ref: '#/components/responses/PortalDisabledError'
+
+# =============================================================================
+# COMPONENTS
+# =============================================================================
+components:
+  securitySchemes:
+    BearerAuth:
+      type: http
+      scheme: bearer
+      description: |
+        Bearer token for portal endpoints. Accepted credential types:
+          - Larabee user session token — a signed-in account holder.
+          - Visitor session token — an anonymous public-portal browser
+            session (from POST /auth/visitor-session).
+          - Tenant portal token (`tpt_…`) — your server-side credential,
+            accepted on server-to-server endpoints only (e.g.
+            /auth/visitor-session).
+
+  schemas:
+    # -------------------------------------------------------------------------
+    # CONFIG
+    # -------------------------------------------------------------------------
+    PortalConfigResponse:
+      type: object
+      required:
+        - portal_enabled
+        - public_portal
+        - brand_image
+      properties:
+        portal_enabled:
+          type: boolean
+          description: |
+            Master kill-switch state. When `false`, every other portal
+            endpoint returns `503 portal_disabled` and no `catalog` block
+            is returned here.
+        brand_image:
+          type: string
+          nullable: true
+          description: |
+            Brand logo as a base64 data URI that replaces the "Portal"
+            wordmark in the header. `null` when unset or the portal is disabled.
+        catalog:
+          type: object
+          description: |
+            Catalog-related configuration. Present only when
+            `portal_enabled = true`.
+          required: [max_page_size]
+          properties:
+            max_page_size:
+              type: integer
+              minimum: 12
+              maximum: 200
+              description: |
+                Tenant-configured upper bound on `GET /lessons` page size.
+                The endpoint clamps `limit` to `[1, min(200, max_page_size)]`.
+        public_portal:
+          type: object
+          description: |
+            Public-mode posture. When `enabled` is true, the public portal at
+            `/learn/<slug>` is the active surface and the authenticated portal is
+            not used — the two are mutually exclusive. `enabled` is the effective
+            state (master switch + public flag + a slug).
+          required: [enabled, slug, allow_self_enrollment]
+          properties:
+            enabled:
+              type: boolean
+            slug:
+              type: string
+              nullable: true
+              description: The public URL slug, or null when not in public mode.
+            allow_self_enrollment:
+              type: boolean
+              description: |
+                When true, the public portal is account-aware — a returning
+                self-enrolled learner can sign in to recover their personalized
+                history + analytics. When false, public mode is anonymous-only.
+
+    # -------------------------------------------------------------------------
+    # CATALOG
+    # -------------------------------------------------------------------------
+    CatalogResponse:
+      type: object
+      required: [data, pagination]
+      properties:
+        data:
+          type: array
+          items:
+            $ref: '#/components/schemas/LessonCard'
+        pagination:
+          $ref: '#/components/schemas/Pagination'
+
+    LessonCard:
+      type: object
+      required:
+        - lesson_id
+        - version_id
+        - section
+        - title
+        - preview_image_url
+        - duration_seconds
+        - progress_state
+        - lesson_status
+      properties:
+        lesson_id:
+          type: string
+          format: uuid
+          description: |
+            Identifier for the lesson model (stable across versions).
+        version_id:
+          type: string
+          format: uuid
+          description: Identifier for this specific published version.
+        version_label:
+          type: string
+          description: Human-readable version label, e.g. "v3".
+        section:
+          type: string
+          enum: [new, in_progress, finished]
+          description: |
+            Derived from the caller's engagement with this version. Group
+            cards by `section` to render the standard portal layout.
+        title:
+          type: string
+        summary:
+          type: string
+          description: Lesson summary.
+        preview_image_url:
+          type: string
+          description: |
+            Tenant-uploaded preview image URL, or an empty string when no
+            image has been set. The portal client falls back to a
+            placeholder for the empty-string case.
+        duration_seconds:
+          type: integer
+          minimum: 0
+          description: |
+            Estimated lesson duration in seconds. May be `0` when an
+            estimate is unavailable.
+        author_name:
+          type: string
+          description: Author name.
+        author_organization:
+          type: string
+          description: Author organization.
+        published_at:
+          type: string
+          format: date-time
+          description: When the version was published.
+        tags:
+          type: array
+          items:
+            type: string
+          description: Lesson tags.
+        progress_state:
+          type: object
+          required: [percent_complete]
+          properties:
+            percent_complete:
+              type: number
+              minimum: 0
+              maximum: 100
+              description: |
+                Real percent-complete: `0` for `new`, `100` for `finished`,
+                and for `in_progress` the lesson's completion policy evaluated
+                over the caller's event stream.
+            last_touched_at:
+              type: string
+              format: date-time
+              nullable: true
+              description: |
+                Most-recent engagement timestamp. Set for `in_progress`
+                and `finished` cards. `null` for `new` cards or when the
+                caller is anonymous.
+            completed_at:
+              type: string
+              format: date-time
+              nullable: true
+              description: Set for `finished` cards. `null` otherwise.
+        lesson_status:
+          type: string
+          enum: [published, draft, in_review]
+          description: |
+            `draft` and `in_review` appear only when the tenant policy
+            allows them AND the per-version `portal_visible` flag is set.
+        share_url:
+          type: string
+          description: |
+            Canonical share link to this version, formatted as
+            `<app-origin>/portal/lesson/<version_id>`.
+        has_newer_version:
+          type: boolean
+          description: |
+            True when a newer *visible* version of this lesson exists in the
+            catalog. Drives a "newer version available" note on engaged cards.
+        is_new_version:
+          type: boolean
+          description: |
+            True when this is a NEW (unengaged) version AND the caller has
+            engaged an older version of the same lesson. Drives a "new version
+            available" badge.
+
+    # -------------------------------------------------------------------------
+    # LESSON DETAIL + PLAYBACK
+    # -------------------------------------------------------------------------
+    ProgressEvent:
+      type: object
+      required: [type, at]
+      description: |
+        A single playback event. `type` is the kind (e.g. `session_init`,
+        `step_start`, `step_complete`, `chapter_complete`, `insight_open`,
+        `insight_close`, `lesson_complete`); extra fields depend on the type
+        (e.g. `chapter`, `step`). Additional properties are allowed.
+      properties:
+        type:
+          type: string
+        at:
+          type: string
+          format: date-time
+      additionalProperties: true
+
+    EventsResponse:
+      type: object
+      required: [instance_id, accepted, discarded, sealed, capture_level]
+      properties:
+        instance_id:
+          type: string
+          format: uuid
+          nullable: true
+          description: The created-or-found instance; `null` when all events were filtered out.
+        accepted:
+          type: integer
+        discarded:
+          type: integer
+        sealed:
+          type: boolean
+          description: True once the instance is sealed (completed).
+        capture_level:
+          type: string
+          enum: [none, init_only, init_and_complete, all]
+
+    # -------------------------------------------------------------------------
+    # ME
+    # -------------------------------------------------------------------------
+    MeProfile:
+      type: object
+      required: [id, full_name, email, role, avatar_signed_url]
+      properties:
+        id:
+          type: string
+          format: uuid
+        full_name:
+          type: string
+        email:
+          type: string
+        role:
+          type: string
+        avatar_signed_url:
+          type: string
+          nullable: true
+          description: Signed URL for the avatar, or `null` when none is set.
+
+    MeAnalyticsResponse:
+      type: object
+      required: [total_time_seconds, lessons_completed, finished, in_progress]
+      properties:
+        total_time_seconds:
+          type: integer
+          minimum: 0
+          description: |
+            Total time spent across all the caller's instances (wall-clock span
+            per instance, summed; no dedup across versions).
+        lessons_completed:
+          type: integer
+          minimum: 0
+          description: Count of completed instances (raw — each completion counts).
+        finished:
+          type: array
+          items:
+            type: object
+            required: [lesson_id, version_id, title]
+            properties:
+              lesson_id: { type: string, format: uuid }
+              version_id: { type: string, format: uuid }
+              title: { type: string }
+              completed_at: { type: string, format: date-time, nullable: true }
+        in_progress:
+          type: array
+          items:
+            type: object
+            required: [lesson_id, version_id, title, percent_complete]
+            properties:
+              lesson_id: { type: string, format: uuid }
+              version_id: { type: string, format: uuid }
+              title: { type: string }
+              percent_complete:
+                type: number
+                minimum: 0
+                maximum: 100
+                description: Real percent-complete (the lesson's policy over the event stream).
+              last_touched_at: { type: string, format: date-time, nullable: true }
+
+    # -------------------------------------------------------------------------
+    # SHARED
+    # -------------------------------------------------------------------------
+    Pagination:
+      type: object
+      required: [limit, offset, has_more]
+      properties:
+        limit:
+          type: integer
+        offset:
+          type: integer
+        has_more:
+          type: boolean
+        next_offset:
+          type: integer
+          nullable: true
+
+    Error:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: string
+        message:
+          type: string
+        request_id:
+          type: string
+          description: |
+            Mirrors the `X-Request-Id` response header. Include this when
+            contacting Larabee support about a failed request.
+
+  responses:
+    UnauthorizedError:
+      description: |
+        Missing or invalid bearer token. Possible `error` values:
+          - `unauthorized` — no bearer, or the bearer could not be
+            authenticated.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    PortalDisabledError:
+      description: |
+        The portal is currently disabled for this tenant. Render an
+        "unavailable" page instead of an error. The condition is
+        reversible — try again later, or check `GET /config` for the
+        current status.
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [error]
+            properties:
+              error:
+                type: string
+                enum: [portal_disabled]
+              message:
+                type: string
+    RateLimitedError:
+      description: |
+        Too many requests. Retry after the period given in the
+        `Retry-After` response header.
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [error]
+            properties:
+              error:
+                type: string
+                enum: [rate_limited]
+              message:
+                type: string
